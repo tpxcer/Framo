@@ -48,8 +48,20 @@ enum RecentSaveItem: Identifiable {
 final class AppModel: ObservableObject {
     @Published private(set) var recentAssets: [CaptureAsset] = []
     @Published private(set) var recentSaveItems: [RecentSaveItem] = []
-    @Published private(set) var isCapturing = false
+    @Published private(set) var sessionState = CaptureSessionStateMachine()
     @Published private(set) var hasPinnedScreenshots = false
+
+    var isCapturing: Bool {
+        sessionState.isBusy
+    }
+
+    var captureStatusText: String {
+        sessionState.statusDisplayText
+    }
+
+    var canCancelActiveCaptureFromMenu: Bool {
+        sessionState.canCancelSafelyFromMenu
+    }
     @Published private(set) var hasScreenCapturePermission = ScreenCapturePermission.isGranted
     @Published private(set) var microphonePermissionStatus = MicrophonePermission.status
     @Published var lastError: String?
@@ -78,6 +90,139 @@ final class AppModel: ObservableObject {
     private let launchAtLoginController = LaunchAtLoginController()
     private var activeScreenRecordingController: AnyObject?
     private var recordingWindowLockAcceptanceWindow: NSWindow?
+    private var activeCaptureTask: Task<Void, Never>?
+
+    private enum CaptureTimeoutError: LocalizedError {
+        case timedOut
+
+        var errorDescription: String? {
+            "屏幕捕获准备超时，请重试。"
+        }
+    }
+
+    private var hasVisibleSelectionOverlay: Bool {
+        qqCaptureOverlay.hasVisiblePanel
+            || selectionOverlay.hasVisiblePanel
+            || windowSelectionOverlay.hasVisiblePanel
+    }
+
+    private func reclaimStaleSelectionIfNeeded() {
+        guard sessionState.isSelecting, !hasVisibleSelectionOverlay else {
+            return
+        }
+        sessionState.cancelNonRecording()
+        qqCaptureOverlay.cancel()
+        selectionOverlay.cancel()
+        windowSelectionOverlay.cancel()
+    }
+
+    func cancelActiveCaptureIfSafe() {
+        guard sessionState.canCancelSafelyFromMenu else {
+            return
+        }
+        let previousPhase = sessionState.phase
+        sessionState.cancelNonRecording()
+        activeCaptureTask?.cancel()
+        activeCaptureTask = nil
+        switch previousPhase {
+        case .preparing:
+            break
+        case .selecting:
+            qqCaptureOverlay.cancel()
+            selectionOverlay.cancel()
+            windowSelectionOverlay.cancel()
+        case .scrolling:
+            scrollingCaptureController.cancel()
+        case .idle, .finalizing, .recording:
+            break
+        }
+    }
+
+    private final class CaptureTimeoutBox<Value: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var resumed = false
+        private var operationTask: Task<Void, Never>?
+        private var timeoutTask: Task<Void, Never>?
+        private var continuation: CheckedContinuation<Value, Error>?
+
+        func setContinuation(_ continuation: CheckedContinuation<Value, Error>) {
+            lock.lock()
+            self.continuation = continuation
+            lock.unlock()
+        }
+
+        func setTasks(operation: Task<Void, Never>, timeout: Task<Void, Never>) {
+            lock.lock()
+            operationTask = operation
+            timeoutTask = timeout
+            let alreadyDone = resumed
+            lock.unlock()
+            if alreadyDone {
+                operation.cancel()
+                timeout.cancel()
+            }
+        }
+
+        func resume(with result: Result<Value, Error>) {
+            lock.lock()
+            guard !resumed else {
+                lock.unlock()
+                return
+            }
+            resumed = true
+            let cont = continuation
+            continuation = nil
+            let op = operationTask
+            let to = timeoutTask
+            operationTask = nil
+            timeoutTask = nil
+            lock.unlock()
+            op?.cancel()
+            to?.cancel()
+            cont?.resume(with: result)
+        }
+
+        func cancel() {
+            resume(with: .failure(CancellationError()))
+        }
+    }
+
+    private func runWithCaptureTimeout<T: Sendable>(
+        seconds: Double = 10,
+        operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        let box = CaptureTimeoutBox<T>()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                box.setContinuation(continuation)
+                let opTask = Task {
+                    do {
+                        let value = try await operation()
+                        box.resume(with: .success(value))
+                    } catch {
+                        box.resume(with: .failure(error))
+                    }
+                }
+                let timeoutTask = Task {
+                    do {
+                        try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                        box.resume(with: .failure(CaptureTimeoutError.timedOut))
+                    } catch {
+                        // 超时任务被取消
+                    }
+                }
+                box.setTasks(operation: opTask, timeout: timeoutTask)
+            }
+        } onCancel: {
+            box.cancel()
+        }
+    }
+
+    private func clearActiveCaptureTask(ifMatches generation: UInt64) {
+        if sessionState.generation == generation {
+            activeCaptureTask = nil
+        }
+    }
 
     init() {
         settings = AppSettings()
@@ -206,6 +351,7 @@ final class AppModel: ObservableObject {
     }
 
     func capture(_ mode: CaptureMode) {
+        reclaimStaleSelectionIfNeeded()
         guard !isCapturing else {
             return
         }
@@ -233,6 +379,7 @@ final class AppModel: ObservableObject {
     }
 
     func recognizeScreenText() {
+        reclaimStaleSelectionIfNeeded()
         guard !isCapturing else {
             return
         }
@@ -254,6 +401,7 @@ final class AppModel: ObservableObject {
     }
 
     func beginScreenRecording() {
+        reclaimStaleSelectionIfNeeded()
         guard !isCapturing else { return }
         guard #available(macOS 15.0, *) else {
             lastError = "区域录屏需要 macOS 15 或更高版本。"
@@ -266,19 +414,27 @@ final class AppModel: ObservableObject {
         }
         refreshPermissionStates()
         lastError = nil
-        isCapturing = true
+        guard let generation = sessionState.beginPreparing(.recording) else { return }
 
         let scalesByDisplayID = Dictionary(uniqueKeysWithValues: NSScreen.screens.compactMap { screen in
             screen.localShotDisplayID.map { ($0, screen.backingScaleFactor) }
         })
         let service = ScreenCaptureKitService()
-        Task { [self] in
+        activeCaptureTask = Task { [self] in
+            defer { clearActiveCaptureTask(ifMatches: generation) }
             do {
-                let previews = try await service.captureDisplayPreviews(
-                    scalesByDisplayID: scalesByDisplayID,
-                    showsCursor: false
-                )
-                let candidates = (try? await service.availableWindows()) ?? []
+                let (previews, candidates) = try await runWithCaptureTimeout {
+                    let previews = try await service.captureDisplayPreviews(
+                        scalesByDisplayID: scalesByDisplayID,
+                        showsCursor: false
+                    )
+                    let candidates = (try? await service.availableWindows()) ?? []
+                    return (previews, candidates)
+                }
+                guard !Task.isCancelled,
+                      sessionState.transitionToSelecting(.recording, generation: generation) else {
+                    return
+                }
                 selectionOverlay.begin(
                     previewImages: previews,
                     candidates: candidates,
@@ -286,33 +442,44 @@ final class AppModel: ObservableObject {
                     instructionText: "移动鼠标自动识别窗口，拖动自由选择录制区域  ·  右键或 Esc 取消"
                 ) { [weak self] result in
                     guard let self else { return }
+                    guard self.sessionState.generation == generation else { return }
                     guard let result else {
-                        self.isCapturing = false
+                        self.sessionState.finish(generation: generation)
                         return
                     }
-                    self.prepareScreenRecording(result)
+                    self.prepareScreenRecording(result, generation: generation)
                 }
+            } catch is CancellationError {
+                sessionState.finish(generation: generation)
             } catch {
-                isCapturing = false
-                lastError = "无法准备屏幕录制：\(error.localizedDescription)"
+                if sessionState.finish(generation: generation) {
+                    lastError = "无法准备屏幕录制：\(error.localizedDescription)"
+                }
             }
         }
     }
 
     @available(macOS 14.0, *)
     private func beginScreenTextRecognitionSelection() {
-        isCapturing = true
+        guard let generation = sessionState.beginPreparing(.recognizeText) else { return }
         let scalesByDisplayID = Dictionary(uniqueKeysWithValues: NSScreen.screens.compactMap { screen in
             screen.localShotDisplayID.map { ($0, screen.backingScaleFactor) }
         })
         let service = ScreenCaptureKitService()
 
-        Task { [self] in
+        activeCaptureTask = Task { [self] in
+            defer { clearActiveCaptureTask(ifMatches: generation) }
             do {
-                let previews = try await service.captureDisplayPreviews(
-                    scalesByDisplayID: scalesByDisplayID,
-                    showsCursor: false
-                )
+                let previews = try await runWithCaptureTimeout {
+                    try await service.captureDisplayPreviews(
+                        scalesByDisplayID: scalesByDisplayID,
+                        showsCursor: false
+                    )
+                }
+                guard !Task.isCancelled,
+                      sessionState.transitionToSelecting(.recognizeText, generation: generation) else {
+                    return
+                }
                 selectionOverlay.begin(
                     previewImages: previews,
                     showsPreviewAsBackground: true,
@@ -321,51 +488,76 @@ final class AppModel: ObservableObject {
                     guard let self else {
                         return
                     }
+                    guard self.sessionState.generation == generation else { return }
                     guard let result else {
-                        self.isCapturing = false
+                        self.sessionState.finish(generation: generation)
                         return
                     }
-                    self.captureSelectedTextRegion(result)
+                    self.captureSelectedTextRegion(result, generation: generation)
                 }
+            } catch is CancellationError {
+                sessionState.finish(generation: generation)
             } catch {
-                isCapturing = false
-                lastError = "无法准备文字区域选择：\(error.localizedDescription)"
+                if sessionState.finish(generation: generation) {
+                    lastError = "无法准备文字区域选择：\(error.localizedDescription)"
+                }
             }
         }
     }
 
     @available(macOS 14.0, *)
-    private func captureSelectedTextRegion(_ result: SelectionOverlayController.Result) {
+    private func captureSelectedTextRegion(
+        _ result: SelectionOverlayController.Result,
+        generation: UInt64
+    ) {
+        guard sessionState.transitionToFinalizing(.recognizeText, generation: generation) else {
+            return
+        }
         let outputURL = nextCaptureURL(mode: .area)
         let service = ScreenCaptureKitService()
         let scaleFactor = result.screen.backingScaleFactor
+        let displayID = result.displayID
+        let sourceRect = result.sourceRect
+        let outputFormat = settings.outputFormat
+        let jpegQuality = settings.jpegQuality
 
-        Task { [self] in
+        activeCaptureTask = Task { [self] in
+            defer { clearActiveCaptureTask(ifMatches: generation) }
             do {
-                let capturedURL = try await service.capture(
-                    displayID: result.displayID,
-                    scaleFactor: scaleFactor,
-                    sourceRect: result.sourceRect,
-                    outputURL: outputURL,
-                    showsCursor: false,
-                    outputFormat: settings.outputFormat,
-                    jpegQuality: settings.jpegQuality
-                )
-                finishTextRecognitionCapture(url: capturedURL)
+                let capturedURL = try await runWithCaptureTimeout {
+                    try await service.capture(
+                        displayID: displayID,
+                        scaleFactor: scaleFactor,
+                        sourceRect: sourceRect,
+                        outputURL: outputURL,
+                        showsCursor: false,
+                        outputFormat: outputFormat,
+                        jpegQuality: jpegQuality
+                    )
+                }
+                guard sessionState.generation == generation else {
+                    try? FileManager.default.removeItem(at: outputURL)
+                    return
+                }
+                finishTextRecognitionCapture(url: capturedURL, generation: generation)
+            } catch is CancellationError {
+                sessionState.finish(generation: generation)
             } catch {
                 try? FileManager.default.removeItem(at: outputURL)
-                isCapturing = false
-                lastError = "文字区域截图失败：\(error.localizedDescription)"
+                if sessionState.finish(generation: generation) {
+                    lastError = "文字区域截图失败：\(error.localizedDescription)"
+                }
             }
         }
     }
 
     #if !APP_STORE
     private func beginSystemTextRecognitionCapture() {
-        isCapturing = true
+        guard let generation = sessionState.beginPreparing(.recognizeText) else { return }
         let outputURL = nextCaptureURL(mode: .area)
 
-        Task { [self] in
+        activeCaptureTask = Task { [self] in
+            defer { clearActiveCaptureTask(ifMatches: generation) }
             do {
                 let capturedURL = try await SystemScreenshotAdapter.capture(
                     mode: .area,
@@ -375,21 +567,30 @@ final class AppModel: ObservableObject {
                     includesWindowShadow: false
                 )
                 guard let capturedURL else {
-                    isCapturing = false
+                    sessionState.finish(generation: generation)
                     return
                 }
-                finishTextRecognitionCapture(url: capturedURL)
+                guard sessionState.generation == generation else {
+                    try? FileManager.default.removeItem(at: outputURL)
+                    return
+                }
+                finishTextRecognitionCapture(url: capturedURL, generation: generation)
+            } catch is CancellationError {
+                sessionState.finish(generation: generation)
             } catch {
                 try? FileManager.default.removeItem(at: outputURL)
-                isCapturing = false
-                lastError = "文字区域截图失败：\(error.localizedDescription)"
+                if sessionState.finish(generation: generation) {
+                    lastError = "文字区域截图失败：\(error.localizedDescription)"
+                }
             }
         }
     }
     #endif
 
-    private func finishTextRecognitionCapture(url: URL) {
-        isCapturing = false
+    private func finishTextRecognitionCapture(url: URL, generation: UInt64) {
+        guard sessionState.finish(generation: generation) else {
+            return
+        }
         let asset = CaptureAsset(url: url, createdAt: .now, mode: .area)
         refreshHistory()
         openOCRResult(asset)
@@ -413,23 +614,33 @@ final class AppModel: ObservableObject {
         }
         #endif
 
-        isCapturing = true
+        let kind: CaptureSessionKind = emphasizesScrollingAction ? .scrolling : .area
+        guard let generation = sessionState.beginPreparing(kind) else { return }
         let scalesByDisplayID = Dictionary(uniqueKeysWithValues: NSScreen.screens.compactMap { screen in
             screen.localShotDisplayID.map { ($0, screen.backingScaleFactor) }
         })
+        let includesCursor = settings.includesCursor
+        let includesOwnWindows = !settings.hidesOwnWindowsWhenCapturing
         let service = ScreenCaptureKitService()
 
-        Task { [self] in
+        activeCaptureTask = Task { [self] in
+            defer { clearActiveCaptureTask(ifMatches: generation) }
             do {
-                let includesOwnWindows = !settings.hidesOwnWindowsWhenCapturing
-                let previews = try await service.captureDisplayPreviews(
-                    scalesByDisplayID: scalesByDisplayID,
-                    showsCursor: settings.includesCursor,
-                    includesOwnWindows: includesOwnWindows
-                )
-                let candidates = (try? await service.availableWindows(
-                    includesOwnWindows: includesOwnWindows
-                )) ?? []
+                let (previews, candidates) = try await runWithCaptureTimeout {
+                    let previews = try await service.captureDisplayPreviews(
+                        scalesByDisplayID: scalesByDisplayID,
+                        showsCursor: includesCursor,
+                        includesOwnWindows: includesOwnWindows
+                    )
+                    let candidates = (try? await service.availableWindows(
+                        includesOwnWindows: includesOwnWindows
+                    )) ?? []
+                    return (previews, candidates)
+                }
+                guard !Task.isCancelled,
+                      sessionState.transitionToSelecting(.area, generation: generation) else {
+                    return
+                }
                 qqCaptureOverlay.begin(
                     previewImages: previews,
                     candidates: candidates,
@@ -438,17 +649,18 @@ final class AppModel: ObservableObject {
                     guard let self else {
                         return
                     }
+                    guard self.sessionState.generation == generation else { return }
                     guard let result else {
-                        self.isCapturing = false
+                        self.sessionState.finish(generation: generation)
                         return
                     }
                     if result.action == .scrolling {
-                        self.beginQQScrollingCapture(result)
+                        self.beginQQScrollingCapture(result, generation: generation)
                         return
                     }
                     if result.action == .recording {
                         guard #available(macOS 15.0, *) else {
-                            self.isCapturing = false
+                            self.sessionState.finish(generation: generation)
                             self.lastError = "区域录屏需要 macOS 15 或更高版本。"
                             return
                         }
@@ -457,24 +669,30 @@ final class AppModel: ObservableObject {
                             displayID: result.displayID,
                             sourceRect: result.sourceRect,
                             targetWindow: result.recordingTargetWindow
-                        ))
+                        ), generation: generation)
                         return
                     }
-                    self.finishQQAreaCapture(result)
+                    self.finishQQAreaCapture(result, generation: generation)
                 }
+            } catch is CancellationError {
+                sessionState.finish(generation: generation)
             } catch {
-                isCapturing = false
-                lastError = "无法冻结屏幕画面：\(error.localizedDescription)"
+                if sessionState.finish(generation: generation) {
+                    lastError = "无法冻结屏幕画面：\(error.localizedDescription)"
+                }
             }
         }
     }
 
     @available(macOS 14.0, *)
-    private func beginQQScrollingCapture(_ result: QQCaptureOverlayResult) {
+    private func beginQQScrollingCapture(_ result: QQCaptureOverlayResult, generation: UInt64) {
         guard let target = result.targetWindow,
               let cropRect = result.windowRelativeRect else {
-            isCapturing = false
+            sessionState.finish(generation: generation)
             lastError = "区域长截图必须完全位于一个可捕获窗口内。"
+            return
+        }
+        guard sessionState.transitionToScrolling(generation: generation) else {
             return
         }
         let outputURL = fileStore.nextCaptureURL(
@@ -494,20 +712,24 @@ final class AppModel: ObservableObject {
             captureCropRect: cropRect,
             selectionRect: selectionRect,
             onComplete: { [weak self] url in
-                self?.finishCapture(url: url, mode: .scrolling)
+                self?.finishCapture(url: url, mode: .scrolling, generation: generation)
             },
             onCancel: { [weak self] in
-                self?.isCapturing = false
+                self?.sessionState.finish(generation: generation)
             },
             onError: { [weak self] message in
-                self?.isCapturing = false
-                self?.lastError = "区域长截图失败：\(message)"
+                if self?.sessionState.finish(generation: generation) == true {
+                    self?.lastError = "区域长截图失败：\(message)"
+                }
             }
         )
     }
 
     @available(macOS 14.0, *)
-    private func finishQQAreaCapture(_ result: QQCaptureOverlayResult) {
+    private func finishQQAreaCapture(_ result: QQCaptureOverlayResult, generation: UInt64) {
+        guard sessionState.transitionToFinalizing(.area, generation: generation) else {
+            return
+        }
         let outputURL = nextCaptureURL(mode: .area)
         let temporaryDirectory = FileManager.default.temporaryDirectory
         let baseURL = temporaryDirectory.appendingPathComponent(
@@ -516,8 +738,9 @@ final class AppModel: ObservableObject {
         let annotatedURL = temporaryDirectory.appendingPathComponent(
             "LocalShot-QQCapture-\(UUID().uuidString)-annotated.png"
         )
-        Task { [self] in
+        activeCaptureTask = Task { [self] in
             defer {
+                clearActiveCaptureTask(ifMatches: generation)
                 try? FileManager.default.removeItem(at: baseURL)
                 try? FileManager.default.removeItem(at: annotatedURL)
             }
@@ -553,15 +776,19 @@ final class AppModel: ObservableObject {
                     jpegQuality: settings.jpegQuality
                 )
 
+                guard sessionState.finish(generation: generation) else {
+                    try? FileManager.default.removeItem(at: outputURL)
+                    return
+                }
                 let asset = CaptureAsset(url: outputURL, createdAt: .now, mode: .area)
-                isCapturing = false
                 refreshHistory()
                 performQQCaptureAction(result.action, asset: asset)
 
             } catch {
                 try? FileManager.default.removeItem(at: outputURL)
-                isCapturing = false
-                lastError = "截图失败：\(error.localizedDescription)"
+                if sessionState.finish(generation: generation) {
+                    lastError = "截图失败：\(error.localizedDescription)"
+                }
             }
         }
     }
@@ -589,7 +816,13 @@ final class AppModel: ObservableObject {
     }
 
     @available(macOS 15.0, *)
-    private func prepareScreenRecording(_ result: SelectionOverlayController.Result) {
+    private func prepareScreenRecording(
+        _ result: SelectionOverlayController.Result,
+        generation: UInt64
+    ) {
+        guard sessionState.transitionToRecording(generation: generation) else {
+            return
+        }
         do {
             let outputURL = try ScreenRecordingFileStore(
                 recordingsDirectory: fileStore.capturesDirectory
@@ -603,21 +836,25 @@ final class AppModel: ObservableObject {
                 self?.lastError = message
             }
             controller.onCancel = { [weak self] in
-                self?.clearScreenRecordingHotKey()
-                self?.activeScreenRecordingController = nil
-                self?.isCapturing = false
+                guard let self, self.sessionState.generation == generation else { return }
+                self.clearScreenRecordingHotKey()
+                self.activeScreenRecordingController = nil
+                self.sessionState.finish(generation: generation)
             }
             controller.onError = { [weak self] message in
-                self?.clearScreenRecordingHotKey()
-                self?.activeScreenRecordingController = nil
-                self?.isCapturing = false
-                self?.lastError = "屏幕录制失败：\(message)"
+                guard let self, self.sessionState.generation == generation else { return }
+                self.clearScreenRecordingHotKey()
+                self.activeScreenRecordingController = nil
+                if self.sessionState.finish(generation: generation) {
+                    self.lastError = "屏幕录制失败：\(message)"
+                }
             }
             controller.onComplete = { [weak self] url in
-                self?.clearScreenRecordingHotKey()
-                self?.activeScreenRecordingController = nil
-                self?.isCapturing = false
-                self?.refreshHistory()
+                guard let self, self.sessionState.generation == generation else { return }
+                self.clearScreenRecordingHotKey()
+                self.activeScreenRecordingController = nil
+                self.sessionState.finish(generation: generation)
+                self.refreshHistory()
                 NSWorkspace.shared.activateFileViewerSelecting([url])
             }
             controller.prepare(
@@ -627,9 +864,11 @@ final class AppModel: ObservableObject {
                 frameRate: settings.screenRecordingFrameRate
             )
         } catch {
+            clearScreenRecordingHotKey()
             activeScreenRecordingController = nil
-            isCapturing = false
-            lastError = "无法准备录制文件：\(error.localizedDescription)"
+            if sessionState.finish(generation: generation) {
+                lastError = "无法准备录制文件：\(error.localizedDescription)"
+            }
         }
     }
 
@@ -674,8 +913,8 @@ final class AppModel: ObservableObject {
         }
         #endif
 
-        isCapturing = true
-        beginScreenCaptureKit(mode: .fullScreen, screen: screen, sourceRect: nil)
+        guard let generation = sessionState.beginPreparing(.fullScreen) else { return }
+        beginScreenCaptureKit(mode: .fullScreen, screen: screen, sourceRect: nil, generation: generation)
     }
 
     private func beginWindowCapture() {
@@ -686,55 +925,86 @@ final class AppModel: ObservableObject {
         }
         #endif
 
-        isCapturing = true
+        guard let generation = sessionState.beginPreparing(.window) else { return }
+        let includesOwnWindows = !settings.hidesOwnWindowsWhenCapturing
         let service = ScreenCaptureKitService()
-        Task { [self] in
+        activeCaptureTask = Task { [self] in
+            defer { clearActiveCaptureTask(ifMatches: generation) }
             do {
-                let candidates = try await service.availableWindows(
-                    includesOwnWindows: !settings.hidesOwnWindowsWhenCapturing
-                )
+                let candidates = try await runWithCaptureTimeout {
+                    try await service.availableWindows(
+                        includesOwnWindows: includesOwnWindows
+                    )
+                }
+                guard !Task.isCancelled else {
+                    sessionState.finish(generation: generation)
+                    return
+                }
                 guard !candidates.isEmpty else {
-                    isCapturing = false
-                    lastError = "没有找到可捕获的窗口。"
+                    if sessionState.finish(generation: generation) {
+                        lastError = "没有找到可捕获的窗口。"
+                    }
+                    return
+                }
+                guard sessionState.transitionToSelecting(.window, generation: generation) else {
                     return
                 }
                 windowSelectionOverlay.begin(candidates: candidates) { [weak self] windowID in
                     guard let self else {
                         return
                     }
+                    guard self.sessionState.generation == generation else { return }
                     guard let windowID else {
-                        self.isCapturing = false
+                        self.sessionState.finish(generation: generation)
                         return
                     }
-                    self.beginScreenCaptureKitWindow(windowID: windowID)
+                    self.beginScreenCaptureKitWindow(windowID: windowID, generation: generation)
                 }
+            } catch is CancellationError {
+                sessionState.finish(generation: generation)
             } catch {
-                isCapturing = false
-                lastError = "读取窗口列表失败：\(error.localizedDescription)"
+                if sessionState.finish(generation: generation) {
+                    lastError = "读取窗口列表失败：\(error.localizedDescription)"
+                }
             }
         }
     }
 
     @available(macOS 14.0, *)
-    private func beginScreenCaptureKitWindow(windowID: CGWindowID) {
+    private func beginScreenCaptureKitWindow(windowID: CGWindowID, generation: UInt64) {
+        guard sessionState.transitionToFinalizing(.window, generation: generation) else {
+            return
+        }
         let outputURL = nextCaptureURL(mode: .window)
+        let includesShadow = settings.includesWindowShadow
+        let showsCursor = settings.includesCursor
+        let outputFormat = settings.outputFormat
+        let jpegQuality = settings.jpegQuality
         let service = ScreenCaptureKitService()
 
-        Task {
+        activeCaptureTask = Task { [self] in
+            defer { clearActiveCaptureTask(ifMatches: generation) }
             do {
-                let capturedURL = try await service.capture(
-                    windowID: windowID,
-                    outputURL: outputURL,
-                    includesShadow: settings.includesWindowShadow,
-                    showsCursor: settings.includesCursor,
-                    outputFormat: settings.outputFormat,
-                    jpegQuality: settings.jpegQuality
-                )
-                finishCapture(url: capturedURL, mode: .window)
+                let capturedURL = try await runWithCaptureTimeout {
+                    try await service.capture(
+                        windowID: windowID,
+                        outputURL: outputURL,
+                        includesShadow: includesShadow,
+                        showsCursor: showsCursor,
+                        outputFormat: outputFormat,
+                        jpegQuality: jpegQuality
+                    )
+                }
+                guard sessionState.generation == generation else {
+                    try? FileManager.default.removeItem(at: outputURL)
+                    return
+                }
+                finishCapture(url: capturedURL, mode: .window, generation: generation)
             } catch {
                 try? FileManager.default.removeItem(at: outputURL)
-                isCapturing = false
-                lastError = "窗口截图失败：\(error.localizedDescription)"
+                if sessionState.finish(generation: generation) {
+                    lastError = "窗口截图失败：\(error.localizedDescription)"
+                }
             }
         }
     }
@@ -743,44 +1013,68 @@ final class AppModel: ObservableObject {
     private func beginScreenCaptureKit(
         mode: CaptureMode,
         screen: NSScreen,
-        sourceRect: CGRect?
+        sourceRect: CGRect?,
+        generation: UInt64
     ) {
         guard let displayID = screen.localShotDisplayID else {
-            isCapturing = false
+            sessionState.finish(generation: generation)
             lastError = "无法识别目标显示器。"
+            return
+        }
+        let kind: CaptureSessionKind = mode == .fullScreen ? .fullScreen : .area
+        guard sessionState.transitionToFinalizing(kind, generation: generation) else {
             return
         }
         let outputURL = nextCaptureURL(mode: mode)
         let service = ScreenCaptureKitService()
         let scaleFactor = screen.backingScaleFactor
+        let showsCursor = settings.includesCursor
+        let outputFormat = settings.outputFormat
+        let jpegQuality = settings.jpegQuality
+        let includesOwnWindows = !settings.hidesOwnWindowsWhenCapturing
 
-        Task {
+        activeCaptureTask = Task { [self] in
+            defer { clearActiveCaptureTask(ifMatches: generation) }
             do {
-                let capturedURL = try await service.capture(
-                    displayID: displayID,
-                    scaleFactor: scaleFactor,
-                    sourceRect: sourceRect,
-                    outputURL: outputURL,
-                    showsCursor: settings.includesCursor,
-                    outputFormat: settings.outputFormat,
-                    jpegQuality: settings.jpegQuality,
-                    includesOwnWindows: !settings.hidesOwnWindowsWhenCapturing
-                )
-                finishCapture(url: capturedURL, mode: mode)
+                let capturedURL = try await runWithCaptureTimeout {
+                    try await service.capture(
+                        displayID: displayID,
+                        scaleFactor: scaleFactor,
+                        sourceRect: sourceRect,
+                        outputURL: outputURL,
+                        showsCursor: showsCursor,
+                        outputFormat: outputFormat,
+                        jpegQuality: jpegQuality,
+                        includesOwnWindows: includesOwnWindows
+                    )
+                }
+                guard sessionState.generation == generation else {
+                    try? FileManager.default.removeItem(at: outputURL)
+                    return
+                }
+                finishCapture(url: capturedURL, mode: mode, generation: generation)
             } catch {
                 try? FileManager.default.removeItem(at: outputURL)
-                isCapturing = false
-                lastError = "截图失败：\(error.localizedDescription)"
+                if sessionState.finish(generation: generation) {
+                    lastError = "截图失败：\(error.localizedDescription)"
+                }
             }
         }
     }
 
     #if !APP_STORE
     private func beginSystemCapture(mode: CaptureMode) {
-        isCapturing = true
+        let kind: CaptureSessionKind = switch mode {
+        case .area: .area
+        case .window: .window
+        case .fullScreen: .fullScreen
+        case .scrolling: .scrolling
+        }
+        guard let generation = sessionState.beginPreparing(kind) else { return }
         let outputURL = nextCaptureURL(mode: mode)
 
-        Task {
+        activeCaptureTask = Task { [self] in
+            defer { clearActiveCaptureTask(ifMatches: generation) }
             do {
                 let capturedURL = try await SystemScreenshotAdapter.capture(
                     mode: mode,
@@ -790,20 +1084,29 @@ final class AppModel: ObservableObject {
                     includesWindowShadow: settings.includesWindowShadow
                 )
                 guard let capturedURL else {
-                    isCapturing = false
+                    sessionState.finish(generation: generation)
                     return
                 }
-                finishCapture(url: capturedURL, mode: mode)
+                guard sessionState.generation == generation else {
+                    try? FileManager.default.removeItem(at: outputURL)
+                    return
+                }
+                finishCapture(url: capturedURL, mode: mode, generation: generation)
+            } catch is CancellationError {
+                sessionState.finish(generation: generation)
             } catch {
-                isCapturing = false
-                lastError = "截图失败：\(error.localizedDescription)"
+                if sessionState.finish(generation: generation) {
+                    lastError = "截图失败：\(error.localizedDescription)"
+                }
             }
         }
     }
     #endif
 
-    private func finishCapture(url: URL, mode: CaptureMode) {
-        isCapturing = false
+    private func finishCapture(url: URL, mode: CaptureMode, generation: UInt64) {
+        guard sessionState.finish(generation: generation) else {
+            return
+        }
         let asset = CaptureAsset(
             url: url,
             createdAt: .now,
@@ -847,7 +1150,7 @@ final class AppModel: ObservableObject {
             asset: asset,
             autoCloseInterval: settings.quickAccessDuration,
             actions: QuickAccessActions(
-                copy: { [weak self] in self?.copyToClipboard(asset) },
+                copy: { [weak self] in self?.copyToClipboard(asset) ?? false },
                 annotate: { [weak self] in self?.openAnnotationEditor(asset) },
                 beautify: { [weak self] in self?.openImageBeautifier(asset) },
                 pin: { [weak self] in self?.pinScreenshot(asset) },
@@ -1084,7 +1387,10 @@ final class AppModel: ObservableObject {
             title: "自动识别窗口"
         )
 
-        isCapturing = true
+        guard let generation = sessionState.beginSelecting(.recording) else {
+            lastError = "当前正在截图或录制，请先完成或取消。"
+            return
+        }
         selectionOverlay.begin(
             previewImages: previewImages,
             candidates: [candidate],
@@ -1094,16 +1400,17 @@ final class AppModel: ObservableObject {
             instructionText: "移动鼠标自动识别窗口，拖动自由选择录制区域  ·  右键或 Esc 取消"
         ) { [weak self] result in
             guard let self else { return }
+            guard self.sessionState.generation == generation else { return }
             guard let result else {
-                self.isCapturing = false
+                self.sessionState.finish(generation: generation)
                 return
             }
             guard #available(macOS 15.0, *) else {
-                self.isCapturing = false
+                self.sessionState.finish(generation: generation)
                 self.lastError = "区域录屏需要 macOS 15 或更高版本。"
                 return
             }
-            self.prepareScreenRecording(result)
+            self.prepareScreenRecording(result, generation: generation)
         }
     }
 
@@ -1623,6 +1930,14 @@ final class AppModel: ObservableObject {
         pinnedScreenshotController.closeAll()
     }
 
+    func copyAssetToClipboard(_ asset: CaptureAsset) -> Bool {
+        copyToClipboard(asset)
+    }
+
+    func openAssetInAnnotationEditor(_ asset: CaptureAsset) {
+        openAnnotationEditor(asset)
+    }
+
     private func openAnnotationEditor(_ asset: CaptureAsset) {
         quickAccessPanel.dismiss()
         annotationEditor.open(asset: asset) { [weak self] message in
@@ -1656,16 +1971,19 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func copyToClipboard(_ asset: CaptureAsset) {
+    @discardableResult
+    private func copyToClipboard(_ asset: CaptureAsset) -> Bool {
         guard let image = NSImage(contentsOf: asset.url) else {
             lastError = "无法读取截图文件。"
-            return
+            return false
         }
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         if !pasteboard.writeObjects([image]) {
             lastError = "复制到剪贴板失败。"
+            return false
         }
+        return true
     }
 
     private func nextCaptureURL(mode: CaptureMode) -> URL {

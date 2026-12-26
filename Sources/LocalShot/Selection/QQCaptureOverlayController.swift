@@ -35,7 +35,19 @@ struct QQCaptureSnappingCandidate {
 final class QQCaptureOverlayController {
     private var panels: [NSPanel] = []
     private var keyMonitor: Any?
+    private var appObservers: [NSObjectProtocol] = []
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var isClosingPanels = false
+    private var overlayGeneration: UInt64 = 0
     private var completion: ((QQCaptureOverlayResult?) -> Void)?
+
+    var hasActiveOverlay: Bool {
+        !panels.isEmpty
+    }
+
+    var hasVisiblePanel: Bool {
+        panels.contains { $0.isVisible }
+    }
 
     func begin(
         previewImages: [CGDirectDisplayID: CGImage],
@@ -49,7 +61,11 @@ final class QQCaptureOverlayController {
         emphasizesScrollingAction: Bool = false,
         completion: @escaping (QQCaptureOverlayResult?) -> Void
     ) {
-        closePanels()
+        if self.completion != nil || !panels.isEmpty {
+            finish(with: nil)
+        }
+        overlayGeneration &+= 1
+        let currentGeneration = overlayGeneration
         self.completion = completion
 
         let primaryScreenHeight = NSScreen.screens
@@ -78,6 +94,8 @@ final class QQCaptureOverlayController {
             panel.isOpaque = false
             panel.backgroundColor = .clear
             panel.hasShadow = false
+            panel.hidesOnDeactivate = false
+            panel.isReleasedWhenClosed = false
             panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
             panel.ignoresMouseEvents = !isInteractive
 
@@ -115,7 +133,11 @@ final class QQCaptureOverlayController {
                 emphasizesScrollingAction: emphasizesScrollingAction
             )
             view.onComplete = { [weak self, weak screen] selectionRect, annotations, action in
-                guard let self, let screen else {
+                guard let self else {
+                    return
+                }
+                guard let screen else {
+                    self.finish(with: nil)
                     return
                 }
                 let sourceRect = ScreenCoordinateConverter.screenCaptureKitSourceRect(
@@ -186,28 +208,121 @@ final class QQCaptureOverlayController {
             keyMonitor = NSEvent.addLocalMonitorForEvents(
                 matching: [.keyDown, .rightMouseDown]
             ) { [weak self] event in
+                guard let self, self.overlayGeneration == currentGeneration else {
+                    return event
+                }
                 if event.type == .rightMouseDown {
-                    self?.finish(with: nil)
+                    if let eventWindow = event.window,
+                       !self.panels.contains(where: { $0 === eventWindow }) {
+                        return event
+                    }
+                    self.finish(with: nil)
                     return nil
                 }
                 guard event.type == .keyDown, event.keyCode == 53 else {
                     return event
                 }
-                self?.finish(with: nil)
+                let preferredWindow = event.window ?? NSApp.keyWindow
+                if let preferredPanel = self.panels.first(where: { $0 === preferredWindow }),
+                   let view = preferredPanel.contentView as? QQCaptureOverlayView,
+                   view.handleEscapeKey() {
+                    return nil
+                }
+                let consumed = self.panels.contains { panel in
+                    (panel.contentView as? QQCaptureOverlayView)?.handleEscapeKey() == true
+                }
+                if !consumed {
+                    self.finish(with: nil)
+                }
                 return nil
             }
         }
 
         NSApp.activate(ignoringOtherApps: true)
-        panels.first?.makeKey()
-        panels.first?.makeFirstResponder(panels.first?.contentView)
+        let targetPanel = panels.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? panels.first
+        targetPanel?.makeKey()
+        targetPanel?.makeFirstResponder(targetPanel?.contentView)
+
+        if isInteractive {
+            installLifecycleObservers(generation: currentGeneration)
+        }
     }
 
     func cancel() {
         finish(with: nil)
     }
 
+    private func installLifecycleObservers(generation: UInt64) {
+        removeLifecycleObservers()
+        let center = NotificationCenter.default
+        let cancelIfCurrent: @Sendable () -> Void = { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.overlayGeneration == generation else {
+                    return
+                }
+                self.finish(with: nil)
+            }
+        }
+
+        appObservers.append(center.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: NSApp,
+            queue: .main
+        ) { _ in
+            cancelIfCurrent()
+        })
+        appObservers.append(center.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            cancelIfCurrent()
+        })
+        for panel in panels {
+            appObservers.append(center.addObserver(
+                forName: NSWindow.willCloseNotification,
+                object: panel,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self,
+                          !self.isClosingPanels,
+                          self.overlayGeneration == generation else {
+                        return
+                    }
+                    self.finish(with: nil)
+                }
+            })
+        }
+
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(workspaceCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            cancelIfCurrent()
+        })
+        workspaceObservers.append(workspaceCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            cancelIfCurrent()
+        })
+    }
+
+    private func removeLifecycleObservers() {
+        let center = NotificationCenter.default
+        appObservers.forEach(center.removeObserver)
+        appObservers.removeAll()
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        workspaceObservers.forEach(workspaceCenter.removeObserver)
+        workspaceObservers.removeAll()
+    }
+
     private func finish(with result: QQCaptureOverlayResult?) {
+        overlayGeneration &+= 1
         let completion = completion
         self.completion = nil
         closePanels()
@@ -215,6 +330,9 @@ final class QQCaptureOverlayController {
     }
 
     private func closePanels() {
+        isClosingPanels = true
+        defer { isClosingPanels = false }
+        removeLifecycleObservers()
         if let keyMonitor {
             NSEvent.removeMonitor(keyMonitor)
             self.keyMonitor = nil

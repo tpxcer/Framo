@@ -13,6 +13,7 @@ final class TranslationResultModel: ObservableObject {
     @Published private(set) var isRecognizing = true
     @Published private(set) var isTranslating = false
     @Published var errorMessage: String?
+    @Published private(set) var copiedFeedbackKey: String?
     @Published var showsTranslation = true
     @Published var targetLanguageIdentifier = "zh-Hans" {
         didSet {
@@ -23,6 +24,7 @@ final class TranslationResultModel: ObservableObject {
 
     let asset: CaptureAsset
     private var recognitionTask: Task<Void, Never>?
+    private var copiedFeedbackTask: Task<Void, Never>?
 
     init(asset: CaptureAsset) {
         self.asset = asset
@@ -76,6 +78,7 @@ final class TranslationResultModel: ObservableObject {
 
     deinit {
         recognitionTask?.cancel()
+        copiedFeedbackTask?.cancel()
     }
 
     func beginTranslation() {
@@ -95,19 +98,65 @@ final class TranslationResultModel: ObservableObject {
     }
 
     func copyTargetText() {
-        copy(combinedTargetText)
+        if copy(combinedTargetText) {
+            triggerCopiedFeedback(key: "all-target")
+        } else {
+            clearCopiedFeedback()
+        }
     }
 
     func copySourceText() {
-        copy(combinedSourceText)
+        if copy(combinedSourceText) {
+            triggerCopiedFeedback(key: "all-source")
+        } else {
+            clearCopiedFeedback()
+        }
     }
 
-    func copy(_ text: String) {
-        guard !text.isEmpty else {
-            return
+    func copySourceBlock(_ block: TranslationTextBlock) {
+        if copy(block.sourceText) {
+            triggerCopiedFeedback(key: "src-\(block.id.uuidString)")
+        } else {
+            clearCopiedFeedback()
         }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    func copyTargetBlock(_ block: TranslationTextBlock) {
+        if copy(block.targetText) {
+            triggerCopiedFeedback(key: "tgt-\(block.id.uuidString)")
+        } else {
+            clearCopiedFeedback()
+        }
+    }
+
+    @discardableResult
+    func copy(_ text: String) -> Bool {
+        guard !text.isEmpty else {
+            return false
+        }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        return pasteboard.setString(text, forType: .string)
+    }
+
+    private func clearCopiedFeedback() {
+        copiedFeedbackTask?.cancel()
+        copiedFeedbackTask = nil
+        copiedFeedbackKey = nil
+    }
+
+    private func triggerCopiedFeedback(key: String) {
+        copiedFeedbackTask?.cancel()
+        copiedFeedbackKey = key
+        copiedFeedbackTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            self?.copiedFeedbackKey = nil
+        }
     }
 
     func exportAs() {
@@ -145,6 +194,7 @@ final class TranslationResultModel: ObservableObject {
         guard !ocrBlocks.isEmpty else {
             return
         }
+        clearCopiedFeedback()
         translatedBlocks = []
         configuration = TranslationSession.Configuration(
             source: nil,

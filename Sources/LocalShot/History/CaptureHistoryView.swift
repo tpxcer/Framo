@@ -49,56 +49,102 @@ struct CaptureHistoryView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Text("截图历史")
-                    .font(.title2.weight(.bold))
+            VStack(spacing: 12) {
+                HStack(spacing: 12) {
+                    Text("截图历史")
+                        .font(.title2.weight(.bold))
 
-                Spacer()
-
-                TextField("搜索文件名、日期或图片文字", text: $filterModel.searchText)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 280)
-
-                Picker("截图类型", selection: $filterModel.mode) {
-                    ForEach(CaptureHistoryModeFilter.allCases) { mode in
-                        Text(mode.displayName).tag(mode)
-                    }
-                }
-                .frame(width: 120)
-
-                Button("刷新", systemImage: "arrow.clockwise") {
-                    appModel.refreshHistory()
-                    searchModel.synchronize(assets: appModel.recentAssets)
-                }
-            }
-            .padding(16)
-
-            HStack(spacing: 8) {
-                if searchModel.isIndexing {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text(searchModel.statusMessage)
-                        .foregroundStyle(.secondary)
                     Spacer()
-                    Button("停止索引") {
-                        searchModel.cancelIndexing()
+
+                    HStack(spacing: 7) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        TextField("搜索文件名、日期或图片文字", text: $filterModel.searchText)
+                            .textFieldStyle(.plain)
+                        if !filterModel.searchText.isEmpty {
+                            Button {
+                                filterModel.searchText = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("清除搜索")
+                        }
                     }
-                } else {
-                    Image(systemName: "text.viewfinder")
-                        .foregroundStyle(.secondary)
-                    Text(searchModel.errorMessage ?? searchModel.statusMessage)
-                        .foregroundColor(
-                            searchModel.errorMessage == nil ? Color.secondary : Color.red
-                        )
-                    Spacer()
-                    Button("更新文字索引") {
+                    .padding(.horizontal, 12)
+                    .frame(width: 286, height: 30)
+                    .background(LocalShotTheme.card, in: Capsule())
+                    .overlay {
+                        Capsule().stroke(LocalShotTheme.cardStroke, lineWidth: 1)
+                    }
+
+                    Button {
+                        appModel.refreshHistory()
                         searchModel.synchronize(assets: appModel.recentAssets)
+                    } label: {
+                        Label("刷新", systemImage: "arrow.clockwise")
                     }
+                    .buttonStyle(LocalShotIconButtonStyle(horizontalPadding: 10))
+                }
+
+                HStack(spacing: 8) {
+                    HStack(spacing: 4) {
+                        ForEach(CaptureHistoryModeFilter.allCases) { mode in
+                            let isSelected = filterModel.mode == mode
+                            Button {
+                                filterModel.mode = mode
+                            } label: {
+                                Text(mode.displayName)
+                                    .font(.caption.weight(.medium))
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 24)
+                                    .foregroundStyle(isSelected ? Color.white : Color.primary)
+                                    .background(
+                                        isSelected ? LocalShotTheme.accentButtonFill : LocalShotTheme.tagBackground,
+                                        in: Capsule()
+                                    )
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("筛选 \(mode.displayName)")
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        }
+                    }
+
+                    Spacer()
+
+                    HStack(spacing: 7) {
+                        if searchModel.isIndexing {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text(searchModel.statusMessage)
+                                .foregroundStyle(.secondary)
+                            Button("停止索引") {
+                                searchModel.cancelIndexing()
+                            }
+                            .buttonStyle(LocalShotIconButtonStyle(horizontalPadding: 8))
+                        } else {
+                            Image(systemName: "text.viewfinder")
+                                .foregroundStyle(.secondary)
+                            Text(searchModel.errorMessage ?? searchModel.statusMessage)
+                                .foregroundColor(
+                                    searchModel.errorMessage == nil ? Color.secondary : Color.red
+                                )
+                            Button("更新文字索引") {
+                                searchModel.synchronize(assets: appModel.recentAssets)
+                            }
+                            .buttonStyle(LocalShotIconButtonStyle(horizontalPadding: 8))
+                        }
+                    }
+                    .font(.caption)
                 }
             }
-            .font(.caption)
             .padding(.horizontal, 16)
-            .padding(.bottom, 10)
+            .padding(.top, 14)
+            .padding(.bottom, 12)
 
             Divider()
 
@@ -118,7 +164,12 @@ struct CaptureHistoryView: View {
                 ScrollView {
                     LazyVGrid(columns: columns, alignment: .leading, spacing: 16) {
                         ForEach(filteredAssets) { asset in
-                            historyCard(asset)
+                            HistoryCardView(
+                                asset: asset,
+                                onOpen: { appModel.showQuickAccess(for: asset) },
+                                onCopy: { appModel.copyAssetToClipboard(asset) },
+                                onAnnotate: { appModel.openAssetInAnnotationEditor(asset) }
+                            )
                         }
                     }
                     .padding(18)
@@ -153,54 +204,145 @@ struct CaptureHistoryView: View {
                 || recognizedText.contains(query)
         }
     }
+}
 
-    private func historyCard(_ asset: CaptureAsset) -> some View {
-        Button {
-            appModel.showQuickAccess(for: asset)
-        } label: {
-            VStack(alignment: .leading, spacing: 9) {
-                Color.clear
-                    .frame(height: 112)
-                    .frame(maxWidth: .infinity)
-                    .overlay {
-                        Image(nsImage: CaptureThumbnail.image(for: asset.url, maxPixelSize: 600))
-                            .resizable()
-                            .scaledToFill()
+private struct HistoryCardView: View {
+    let asset: CaptureAsset
+    let onOpen: () -> Void
+    let onCopy: () -> Bool
+    let onAnnotate: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var cardState = CardState()
+
+    var body: some View {
+        let cardShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let actionsVisible = cardState.isHovered || cardState.showsCopied
+        ZStack(alignment: .topTrailing) {
+            Button(action: onOpen) {
+                VStack(alignment: .leading, spacing: 9) {
+                    Color.clear
+                        .frame(height: 112)
+                        .frame(maxWidth: .infinity)
+                        .overlay {
+                            Image(nsImage: CaptureThumbnail.image(for: asset.url, maxPixelSize: 600))
+                                .resizable()
+                                .scaledToFill()
+                        }
+                        .clipped()
+                        .background(.quaternary)
+                        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+                    HStack(spacing: 6) {
+                        Image(systemName: asset.mode.symbolName)
+                            .foregroundStyle(cardState.isHovered ? LocalShotTheme.accent : .secondary)
+                        Text(asset.mode.displayName)
+                            .font(.subheadline.weight(.medium))
+                        Spacer(minLength: 4)
+                        LocalShotTag(text: asset.url.pathExtension.uppercased())
                     }
-                    .clipped()
-                    .background(.quaternary)
-                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
 
-                HStack(spacing: 6) {
-                    Image(systemName: asset.mode.symbolName)
-                        .foregroundStyle(.secondary)
-                    Text(asset.mode.displayName)
-                        .font(.subheadline.weight(.medium))
-                    Spacer(minLength: 4)
-                    Text(asset.url.pathExtension.uppercased())
-                        .font(.caption2.monospaced())
+                    Text(asset.createdAt.formatted(date: .abbreviated, time: .shortened))
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-
-                Text(asset.createdAt.formatted(date: .abbreviated, time: .shortened))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                Text(asset.url.lastPathComponent)
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                .padding(10)
+                .contentShape(cardShape)
             }
-            .padding(10)
-            .background(LocalShotTheme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(LocalShotTheme.cardStroke, lineWidth: 1)
+            .buttonStyle(.plain)
+            .help("打开快速操作 · \(asset.url.lastPathComponent)")
+            .accessibilityLabel("\(asset.mode.displayName)，\(asset.createdAt.formatted())")
+
+            // 快捷操作作为兄弟层放在外层 ZStack，避免与主按钮手势冲突并保持键盘/VoiceOver 可达
+            HStack(spacing: 5) {
+                Button {
+                    if onCopy() {
+                        cardState.triggerCopied()
+                    } else {
+                        cardState.clearCopied()
+                    }
+                } label: {
+                    Image(systemName: cardState.showsCopied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 11, weight: .semibold))
+                        .frame(width: 24, height: 22)
+                }
+                .buttonStyle(LocalShotPrimaryButtonStyle(horizontalPadding: 0, minHeight: 22, cornerRadius: 6))
+                .help(cardState.showsCopied ? "已复制" : "复制截图")
+                .accessibilityLabel(cardState.showsCopied ? "已复制" : "复制截图")
+
+                Button {
+                    onAnnotate()
+                } label: {
+                    Image(systemName: "pencil.and.outline")
+                        .font(.system(size: 11, weight: .semibold))
+                        .frame(width: 24, height: 22)
+                }
+                .buttonStyle(LocalShotIconButtonStyle(horizontalPadding: 0))
+                .help("标注截图")
+                .accessibilityLabel("标注截图")
+            }
+            .padding(16)
+            .opacity(actionsVisible ? 1 : 0.001)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: actionsVisible)
+        }
+        .background(LocalShotTheme.card, in: cardShape)
+        .overlay {
+            cardShape
+                .stroke(
+                    cardState.isHovered ? LocalShotTheme.accent.opacity(0.55) : LocalShotTheme.cardStroke,
+                    lineWidth: cardState.isHovered ? 1.5 : 1
+                )
+        }
+        .overlay {
+            cardShape
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [LocalShotTheme.glassHighlight, .clear],
+                        startPoint: .top,
+                        endPoint: .center
+                    ),
+                    lineWidth: 0.8
+                )
+        }
+        .shadow(
+            color: Color.black.opacity(cardState.isHovered ? 0.10 : 0.03),
+            radius: cardState.isHovered ? 8 : 3,
+            y: cardState.isHovered ? 3 : 1
+        )
+        .onHover { hovering in
+            cardState.isHovered = hovering
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: cardState.isHovered)
+    }
+
+    @MainActor
+    private final class CardState: ObservableObject {
+        @Published var isHovered = false
+        @Published var showsCopied = false
+        private var resetTask: Task<Void, Never>?
+
+        func clearCopied() {
+            resetTask?.cancel()
+            resetTask = nil
+            showsCopied = false
+        }
+
+        func triggerCopied() {
+            resetTask?.cancel()
+            showsCopied = true
+            resetTask = Task { @MainActor [weak self] in
+                do {
+                    try await Task.sleep(nanoseconds: 1_000_000_000)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                self?.showsCopied = false
             }
         }
-        .buttonStyle(.plain)
-        .help("打开快速操作")
-        .accessibilityLabel("\(asset.mode.displayName)，\(asset.createdAt.formatted())")
+
+        deinit {
+            resetTask?.cancel()
+        }
     }
 }

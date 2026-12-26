@@ -661,6 +661,48 @@ do {
         "60 FPS 文件大小估算没有随帧率提高"
     )
 
+    var sessionState = CaptureSessionStateMachine()
+    try require(!sessionState.isBusy && !sessionState.canCancelSafelyFromMenu, "初始会话状态应为空闲")
+    try require(sessionState.beginPreparing(.area) == 1, "首次进入准备阶段失败")
+    try require(sessionState.isBusy && sessionState.isPreparing && sessionState.canCancelSafelyFromMenu, "准备阶段状态属性错误")
+    try require(sessionState.beginPreparing(.window) == nil, "忙碌时不应允许开启第二个截图会话")
+    try require(sessionState.transitionToSelecting(.area, generation: 1), "准备到选区状态切换失败")
+    try require(sessionState.isSelecting && sessionState.canCancelSafelyFromMenu, "选区阶段状态属性错误")
+    try require(sessionState.transitionToFinalizing(.area, generation: 1), "选区到保存状态切换失败")
+    try require(!sessionState.canCancelSafelyFromMenu, "保存阶段不应允许菜单强制取消")
+    try require(!sessionState.cancelNonRecording(), "保存阶段不应被 cancelNonRecording 重置")
+    try require(sessionState.finish(generation: 1) && !sessionState.isBusy, "完成当前代次会话失败")
+
+    guard let staleGen = sessionState.beginPreparing(.area) else {
+        throw CheckError.failed("无法重新开启截图会话")
+    }
+    try require(sessionState.cancelNonRecording(), "准备阶段取消失败")
+    try require(!sessionState.isBusy && sessionState.generation != staleGen, "取消后应回到空闲并递增代次")
+    guard let nextGen = sessionState.beginPreparing(.window) else {
+        throw CheckError.failed("取消后无法重新开启截图会话")
+    }
+    try require(!sessionState.transitionToSelecting(.area, generation: staleGen), "过期代次不应推进新会话")
+    try require(!sessionState.finish(generation: staleGen), "过期代次不应结束新会话")
+    try require(sessionState.isPreparing && sessionState.generation == nextGen, "过期代次影响当前会话")
+    try require(sessionState.transitionToSelecting(.window, generation: nextGen), "新代次进入选区失败")
+    try require(sessionState.cancelNonRecording() && !sessionState.isBusy, "选区阶段应允许安全取消")
+
+    guard let scrollGen = sessionState.beginPreparing(.scrolling) else {
+        throw CheckError.failed("无法开启长截图会话")
+    }
+    try require(sessionState.transitionToScrolling(generation: scrollGen), "进入长截图阶段失败")
+    try require(sessionState.isScrolling && sessionState.canCancelSafelyFromMenu, "长截图阶段应允许安全取消")
+    try require(sessionState.cancelNonRecording() && !sessionState.isBusy, "长截图阶段安全取消失败")
+
+    guard let recGen = sessionState.beginPreparing(.recording) else {
+        throw CheckError.failed("无法开启录屏会话")
+    }
+    try require(sessionState.transitionToSelecting(.recording, generation: recGen), "录屏选区切换失败")
+    try require(sessionState.transitionToRecording(generation: recGen), "进入录屏阶段失败")
+    try require(sessionState.isRecording && !sessionState.canCancelSafelyFromMenu, "录屏阶段不应允许安全取消")
+    try require(!sessionState.cancelNonRecording() && sessionState.isRecording, "cancelNonRecording 绝不能中断正常录屏")
+    try require(sessionState.finish(generation: recGen) && !sessionState.isBusy, "录屏正常结束失败")
+
     print("LocalShotCoreCheck: PASS")
 } catch {
     fputs("LocalShotCoreCheck: FAIL - \(error)\n", stderr)

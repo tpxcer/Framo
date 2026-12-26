@@ -201,6 +201,20 @@ final class QQCaptureOverlayView: NSView, NSTextFieldDelegate {
 
     override var acceptsFirstResponder: Bool { true }
 
+    @discardableResult
+    func handleEscapeKey() -> Bool {
+        if textEditor != nil {
+            commitTextEditorIfNeeded()
+            return true
+        }
+        if selectedAnnotationID != nil {
+            selectedAnnotationID = nil
+            needsDisplay = true
+            return true
+        }
+        return false
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let trackingArea {
@@ -320,7 +334,7 @@ final class QQCaptureOverlayView: NSView, NSTextFieldDelegate {
         if phase == .editing,
            event.clickCount >= 2,
            selectionRect.contains(point),
-           toolbarButtons().allSatisfy({ !$0.rect.contains(point) }) {
+           !toolbarRect().contains(point) {
             complete(with: .finish)
             return
         }
@@ -328,6 +342,10 @@ final class QQCaptureOverlayView: NSView, NSTextFieldDelegate {
         if phase == .editing {
             if let button = toolbarButtons().first(where: { $0.rect.contains(point) }) {
                 handleToolbarItem(button.id)
+                return
+            }
+            if toolbarRect().contains(point) {
+                // 吞掉落在工具栏分隔线或空白内边距上的点击，避免穿透到画布误清空标注
                 return
             }
             if handlePropertyPanelClick(at: point) {
@@ -668,11 +686,19 @@ final class QQCaptureOverlayView: NSView, NSTextFieldDelegate {
             return
         }
         for handleRect in selectionHandleRects().values {
+            let circleRect = handleRect.insetBy(dx: -0.5, dy: -0.5)
+            context.saveGState()
+            context.setShadow(
+                offset: CGSize(width: 0, height: -1),
+                blur: 3,
+                color: NSColor.black.withAlphaComponent(0.24).cgColor
+            )
             context.setFillColor(NSColor.white.cgColor)
-            context.fill(handleRect)
+            context.fillEllipse(in: circleRect)
+            context.restoreGState()
             context.setStrokeColor(accent.cgColor)
             context.setLineWidth(1.5)
-            context.stroke(handleRect)
+            context.strokeEllipse(in: circleRect)
         }
     }
 
@@ -685,18 +711,22 @@ final class QQCaptureOverlayView: NSView, NSTextFieldDelegate {
         let size = text.size(withAttributes: attributes)
         var labelRect = CGRect(
             x: rect.minX,
-            y: rect.maxY + 7,
-            width: size.width + 16,
+            y: rect.maxY + 8,
+            width: size.width + 18,
             height: size.height + 10
         )
         if labelRect.maxY > bounds.maxY - 6 {
-            labelRect.origin.y = rect.maxY - labelRect.height - 7
+            labelRect.origin.y = rect.maxY - labelRect.height - 8
         }
         labelRect.origin.x = min(max(labelRect.minX, 6), bounds.maxX - labelRect.width - 6)
+        let pill = NSBezierPath(roundedRect: labelRect, xRadius: 7, yRadius: 7)
         LocalShotTheme.overlayLabelNSColor.setFill()
-        NSBezierPath(roundedRect: labelRect, xRadius: 5, yRadius: 5).fill()
+        pill.fill()
+        NSColor.white.withAlphaComponent(0.16).setStroke()
+        pill.lineWidth = 0.75
+        pill.stroke()
         text.draw(
-            at: CGPoint(x: labelRect.minX + 8, y: labelRect.minY + 5),
+            at: CGPoint(x: labelRect.minX + 9, y: labelRect.minY + 5),
             withAttributes: attributes
         )
     }
@@ -726,7 +756,13 @@ final class QQCaptureOverlayView: NSView, NSTextFieldDelegate {
         )
     }
 
-    private func toolbarButtons() -> [ToolbarButton] {
+    private struct ToolbarLayout {
+        let rect: CGRect
+        let buttons: [ToolbarButton]
+        let dividerXs: [CGFloat]
+    }
+
+    private func toolbarLayout() -> ToolbarLayout {
         let items: [(ToolbarItemID, String, String)] = [
             (.tool(.arrow), Tool.arrow.symbolName, Tool.arrow.label),
             (.tool(.pen), Tool.pen.symbolName, Tool.pen.label),
@@ -735,38 +771,28 @@ final class QQCaptureOverlayView: NSView, NSTextFieldDelegate {
             (.tool(.rectangle), Tool.rectangle.symbolName, Tool.rectangle.label),
             (.tool(.step), Tool.step.symbolName, Tool.step.label),
             (.tool(.text), Tool.text.symbolName, Tool.text.label),
-            (.undo, "arrow.uturn.backward", "撤销"),
+            (.undo, "arrow.uturn.backward", "撤销 ⌘Z"),
             (.scrolling, CaptureMode.scrolling.symbolName, "长截图"),
             (.recording, "record.circle", "区域录屏"),
             (.recognizeText, "text.viewfinder", "识别文字"),
             (.translate, "translate", "翻译"),
             (.pin, "pin", "置顶"),
             (.save, "square.and.arrow.down", "另存为"),
-            (.cancel, "xmark", "取消"),
-            (.finish, "checkmark", "完成并复制")
+            (.cancel, "xmark", "取消 Esc"),
+            (.finish, "checkmark", "完成并复制 ↩")
         ]
-        let toolbar = toolbarRect()
+        // 保留既有按钮顺序，在“撤销”和“置顶”后各插入一条细分隔线形成三段分组
+        let dividerAfterIndices: Set<Int> = [7, 12]
+        let paddingX: CGFloat = 8
         let buttonSize: CGFloat = 32
         let gap: CGFloat = 2
-        return items.enumerated().map { index, item in
-            ToolbarButton(
-                id: item.0,
-                rect: CGRect(
-                    x: toolbar.minX + 8 + CGFloat(index) * (buttonSize + gap),
-                    y: toolbar.minY + 7,
-                    width: buttonSize,
-                    height: buttonSize
-                ),
-                symbolName: item.1,
-                label: item.2
-            )
-        }
-    }
-
-    private func toolbarRect() -> CGRect {
-        let buttonCount: CGFloat = 16
-        let width = 16 + buttonCount * 32 + (buttonCount - 1) * 2
+        let dividerSlotWidth: CGFloat = 11
+        let width = paddingX * 2
+            + CGFloat(items.count) * buttonSize
+            + CGFloat(items.count - 1) * gap
+            + CGFloat(dividerAfterIndices.count) * dividerSlotWidth
         let height: CGFloat = 46
+
         var rect = CGRect(
             x: selectionRect.maxX - width,
             y: selectionRect.minY - height - 10,
@@ -778,7 +804,37 @@ final class QQCaptureOverlayView: NSView, NSTextFieldDelegate {
         }
         rect.origin.x = min(max(rect.minX, bounds.minX + 6), bounds.maxX - width - 6)
         rect.origin.y = min(max(rect.minY, bounds.minY + 6), bounds.maxY - height - 6)
-        return rect
+
+        var cursorX = rect.minX + paddingX
+        var buttons: [ToolbarButton] = []
+        var dividerXs: [CGFloat] = []
+        for (index, item) in items.enumerated() {
+            buttons.append(ToolbarButton(
+                id: item.0,
+                rect: CGRect(
+                    x: cursorX,
+                    y: rect.minY + 7,
+                    width: buttonSize,
+                    height: buttonSize
+                ),
+                symbolName: item.1,
+                label: item.2
+            ))
+            cursorX += buttonSize + gap
+            if dividerAfterIndices.contains(index) {
+                dividerXs.append(cursorX + (dividerSlotWidth - gap) / 2 - 0.5)
+                cursorX += dividerSlotWidth
+            }
+        }
+        return ToolbarLayout(rect: rect, buttons: buttons, dividerXs: dividerXs)
+    }
+
+    private func toolbarButtons() -> [ToolbarButton] {
+        toolbarLayout().buttons
+    }
+
+    private func toolbarRect() -> CGRect {
+        toolbarLayout().rect
     }
 
     private func propertyPanelRect() -> CGRect {
@@ -794,11 +850,24 @@ final class QQCaptureOverlayView: NSView, NSTextFieldDelegate {
     }
 
     private func drawToolbar(context: CGContext) {
-        let toolbar = toolbarRect()
+        let layout = toolbarLayout()
+        let toolbar = layout.rect
         drawFloatingPanel(toolbar, context: context)
 
+        let dividerColor = themeColor(LocalShotTheme.overlayStrokeNSColor)
+            .withAlphaComponent(effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? 0.22 : 0.14)
+        context.saveGState()
+        context.setStrokeColor(dividerColor.cgColor)
+        context.setLineWidth(1)
+        for x in layout.dividerXs {
+            context.move(to: CGPoint(x: x, y: toolbar.midY - 9))
+            context.addLine(to: CGPoint(x: x, y: toolbar.midY + 9))
+        }
+        context.strokePath()
+        context.restoreGState()
+
         let accent = themeColor(LocalShotTheme.accentNSColor)
-        for button in toolbarButtons() {
+        for button in layout.buttons {
             let isSelected: Bool
             if case let .tool(tool) = button.id {
                 isSelected = selectedTool == tool
@@ -818,8 +887,8 @@ final class QQCaptureOverlayView: NSView, NSTextFieldDelegate {
                 let fill: NSColor
                 let border: NSColor
                 if button.id == .finish {
-                    fill = accent
-                    border = NSColor.white.withAlphaComponent(0.34)
+                    fill = isHovered ? accent.blended(withFraction: 0.1, of: .white) ?? accent : accent
+                    border = NSColor.white.withAlphaComponent(0.36)
                 } else if isCancelHovered {
                     fill = NSColor.systemRed.withAlphaComponent(0.85)
                     border = .clear
@@ -837,12 +906,23 @@ final class QQCaptureOverlayView: NSView, NSTextFieldDelegate {
                     context.setShadow(
                         offset: CGSize(width: 0, height: -2),
                         blur: 8,
-                        color: accent.withAlphaComponent(0.28).cgColor
+                        color: accent.withAlphaComponent(0.32).cgColor
                     )
                 }
                 fill.setFill()
                 buttonPath.fill()
                 context.restoreGState()
+                if button.id == .finish {
+                    context.saveGState()
+                    buttonPath.addClip()
+                    NSColor.white.withAlphaComponent(0.32).setStroke()
+                    let highlight = NSBezierPath()
+                    highlight.move(to: CGPoint(x: button.rect.minX + 8, y: button.rect.maxY - 1))
+                    highlight.line(to: CGPoint(x: button.rect.maxX - 8, y: button.rect.maxY - 1))
+                    highlight.lineWidth = 1
+                    highlight.stroke()
+                    context.restoreGState()
+                }
                 border.setStroke()
                 buttonPath.lineWidth = 0.8
                 buttonPath.stroke()
@@ -853,11 +933,11 @@ final class QQCaptureOverlayView: NSView, NSTextFieldDelegate {
         }
 
         if let hoveredToolbarItem,
-           let hovered = toolbarButtons().first(where: { $0.id == hoveredToolbarItem }) {
+           let hovered = layout.buttons.first(where: { $0.id == hoveredToolbarItem }) {
             drawTooltip(hovered.label, above: hovered.rect)
         } else if emphasizesScrollingAction,
                   annotations.isEmpty,
-                  let scrolling = toolbarButtons().first(where: { $0.id == .scrolling }) {
+                  let scrolling = layout.buttons.first(where: { $0.id == .scrolling }) {
             drawTooltip("点击这里开始区域长截图", above: scrolling.rect)
         }
     }
@@ -1097,15 +1177,26 @@ final class QQCaptureOverlayView: NSView, NSTextFieldDelegate {
         ]
         let size = text.size(withAttributes: attributes)
         var tooltip = CGRect(
-            x: rect.midX - size.width / 2 - 7,
-            y: rect.maxY + 8,
-            width: size.width + 14,
-            height: size.height + 8
+            x: rect.midX - size.width / 2 - 8,
+            y: rect.maxY + 9,
+            width: size.width + 16,
+            height: size.height + 9
         )
         tooltip.origin.x = min(max(tooltip.minX, 4), bounds.maxX - tooltip.width - 4)
+        let path = NSBezierPath(roundedRect: tooltip, xRadius: 7, yRadius: 7)
+        NSGraphicsContext.saveGraphicsState()
+        let shadow = NSShadow()
+        shadow.shadowOffset = NSSize(width: 0, height: -2)
+        shadow.shadowBlurRadius = 8
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.28)
+        shadow.set()
         LocalShotTheme.overlayLabelNSColor.setFill()
-        NSBezierPath(roundedRect: tooltip, xRadius: 5, yRadius: 5).fill()
-        text.draw(at: CGPoint(x: tooltip.minX + 7, y: tooltip.minY + 4), withAttributes: attributes)
+        path.fill()
+        NSGraphicsContext.restoreGraphicsState()
+        NSColor.white.withAlphaComponent(0.14).setStroke()
+        path.lineWidth = 0.75
+        path.stroke()
+        text.draw(at: CGPoint(x: tooltip.minX + 8, y: tooltip.minY + 4.5), withAttributes: attributes)
     }
 
     private func handleToolbarItem(_ item: ToolbarItemID) {

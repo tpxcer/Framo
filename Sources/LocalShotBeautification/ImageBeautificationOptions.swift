@@ -21,20 +21,30 @@ public enum BeautificationBackground: Codable, Hashable, Sendable {
 
 public enum BeautificationBackgroundPreset: String, CaseIterable, Codable, Identifiable, Sendable {
     case system
+    case aurora
+    case apricot
+    case mint
     case ocean
     case sunset
     case graphite
+    case midnight
     case paper
+    case transparent
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
         case .system: "系统蓝紫"
+        case .aurora: "粉紫极光"
+        case .apricot: "暖杏奶白"
+        case .mint: "薄荷青雾"
         case .ocean: "海洋"
         case .sunset: "日落"
         case .graphite: "石墨"
+        case .midnight: "午夜紫蓝"
         case .paper: "浅色纸张"
+        case .transparent: "透明背景"
         }
     }
 
@@ -44,6 +54,21 @@ public enum BeautificationBackgroundPreset: String, CaseIterable, Codable, Ident
             .linearGradient(
                 start: BeautificationColor(red: 0.21, green: 0.45, blue: 0.96),
                 end: BeautificationColor(red: 0.55, green: 0.28, blue: 0.90)
+            )
+        case .aurora:
+            .linearGradient(
+                start: BeautificationColor(red: 0.95, green: 0.72, blue: 0.98),
+                end: BeautificationColor(red: 0.49, green: 0.36, blue: 0.98)
+            )
+        case .apricot:
+            .linearGradient(
+                start: BeautificationColor(red: 0.99, green: 0.90, blue: 0.85),
+                end: BeautificationColor(red: 0.96, green: 0.73, blue: 0.60)
+            )
+        case .mint:
+            .linearGradient(
+                start: BeautificationColor(red: 0.65, green: 0.95, blue: 0.82),
+                end: BeautificationColor(red: 0.22, green: 0.74, blue: 0.97)
             )
         case .ocean:
             .linearGradient(
@@ -60,8 +85,15 @@ public enum BeautificationBackgroundPreset: String, CaseIterable, Codable, Ident
                 start: BeautificationColor(red: 0.19, green: 0.21, blue: 0.25),
                 end: BeautificationColor(red: 0.05, green: 0.06, blue: 0.08)
             )
+        case .midnight:
+            .linearGradient(
+                start: BeautificationColor(red: 0.14, green: 0.11, blue: 0.29),
+                end: BeautificationColor(red: 0.06, green: 0.09, blue: 0.16)
+            )
         case .paper:
             .solid(BeautificationColor(red: 0.95, green: 0.95, blue: 0.93))
+        case .transparent:
+            .solid(BeautificationColor(red: 0, green: 0, blue: 0, alpha: 0))
         }
     }
 }

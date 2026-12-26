@@ -23,6 +23,7 @@ final class ScrollingCaptureController {
     private let progressController = ScrollingCaptureProgressController()
     private let selectionBorderController = ScrollingCaptureSelectionBorderController()
     private var operationTask: Task<Void, Never>?
+    private var sessionGeneration: UInt64 = 0
 
     var isRunning: Bool {
         operationTask != nil
@@ -40,6 +41,8 @@ final class ScrollingCaptureController {
         onError: @escaping (String) -> Void
     ) {
         cancel()
+        sessionGeneration &+= 1
+        let generation = sessionGeneration
         if let selectionRect {
             selectionBorderController.show(selectionRect: selectionRect)
         }
@@ -62,9 +65,11 @@ final class ScrollingCaptureController {
                 .appendingPathComponent("LocalShotScrolling-\(UUID().uuidString)", isDirectory: true)
             defer {
                 try? FileManager.default.removeItem(at: temporaryDirectory)
-                progressController.dismiss()
-                selectionBorderController.dismiss()
-                operationTask = nil
+                if self.sessionGeneration == generation {
+                    progressController.dismiss()
+                    selectionBorderController.dismiss()
+                    operationTask = nil
+                }
             }
 
             do {
@@ -220,7 +225,10 @@ final class ScrollingCaptureController {
     }
 
     func cancel() {
+        sessionGeneration &+= 1
         operationTask?.cancel()
+        operationTask = nil
+        progressController.dismiss()
         selectionBorderController.dismiss()
     }
 

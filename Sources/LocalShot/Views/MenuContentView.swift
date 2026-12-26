@@ -54,7 +54,14 @@ struct MenuContentView: View {
         }
 
         if model.isCapturing {
-            Text("正在截图或录制…")
+            Section("当前状态") {
+                Text(model.captureStatusText)
+                if model.canCancelActiveCaptureFromMenu {
+                    Button("取消当前截图", systemImage: "xmark.circle") {
+                        model.cancelActiveCaptureIfSafe()
+                    }
+                }
+            }
         }
 
         if model.hasPinnedScreenshots {

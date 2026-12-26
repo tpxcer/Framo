@@ -5,12 +5,14 @@ import SwiftUI
 struct QuickAccessView: View {
     let asset: CaptureAsset
     let actions: QuickAccessActions
+    @ObservedObject var model: QuickAccessPanelModel
 
     private var previewImage: NSImage {
         CaptureThumbnail.image(for: asset.url, maxPixelSize: 360)
     }
 
     var body: some View {
+        let cardShape = RoundedRectangle(cornerRadius: 18, style: .continuous)
         HStack(spacing: 12) {
             Image(nsImage: previewImage)
                 .resizable()
@@ -36,10 +38,15 @@ struct QuickAccessView: View {
                 }
 
                 HStack(spacing: 6) {
-                    Button(action: actions.copy) {
-                        Label("复制", systemImage: "doc.on.doc")
+                    Button {
+                        _ = actions.copy()
+                    } label: {
+                        Label(
+                            model.showsCopiedFeedback ? "已复制" : "复制",
+                            systemImage: model.showsCopiedFeedback ? "checkmark" : "doc.on.doc"
+                        )
                     }
-                    .buttonStyle(LocalShotIconButtonStyle(isSelected: true, horizontalPadding: 9))
+                    .buttonStyle(LocalShotPrimaryButtonStyle(horizontalPadding: 10))
                     .help("复制")
 
                     Button(action: actions.annotate) {
@@ -60,14 +67,22 @@ struct QuickAccessView: View {
                         Button("删除", systemImage: "trash", role: .destructive, action: actions.delete)
                     } label: {
                         Image(systemName: "ellipsis")
+                            .foregroundStyle(Color.primary)
+                            .frame(width: 28, height: 26)
+                            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                     }
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
+                    .fixedSize()
                     .frame(width: 28, height: 26)
                     .background(
                         LocalShotTheme.card,
                         in: RoundedRectangle(cornerRadius: 7, style: .continuous)
                     )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .stroke(LocalShotTheme.cardStroke, lineWidth: 1)
+                    }
                     .help("更多")
                     .accessibilityLabel("更多")
                 }
@@ -76,13 +91,39 @@ struct QuickAccessView: View {
         }
         .padding(12)
         .frame(width: 456, height: 112)
+        .overlay(alignment: .bottom) {
+            if model.hasAutoClose {
+                GeometryReader { proxy in
+                    Capsule()
+                        .fill(LocalShotTheme.accent.opacity(0.85))
+                        .frame(width: max(0, proxy.size.width * model.remainingProgress), height: 2.5)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(height: 2.5)
+                .animation(.linear(duration: 0.1), value: model.remainingProgress)
+            }
+        }
         .background {
             LocalShotBackground()
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         }
+        .clipShape(cardShape)
         .overlay {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .stroke(LocalShotTheme.cardStroke, lineWidth: 1)
+        }
+        .overlay {
+            cardShape
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [LocalShotTheme.glassHighlight, .clear],
+                        startPoint: .top,
+                        endPoint: .center
+                    ),
+                    lineWidth: 0.9
+                )
+        }
+        .onHover { hovering in
+            model.setHovered(hovering)
         }
         .tint(LocalShotTheme.accent)
     }

@@ -1124,9 +1124,14 @@ struct ScreenRecordingControlView: View {
             Button(controller.primaryButtonTitle) {
                 controller.performPrimaryAction()
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .tint(controller.isRecording || controller.isPaused ? .red : .blue)
+            .buttonStyle(
+                LocalShotPrimaryButtonStyle(
+                    tint: controller.isRecording || controller.isPaused ? .red : .blue,
+                    horizontalPadding: 10,
+                    minHeight: 24,
+                    cornerRadius: 6
+                )
+            )
             .disabled(controller.isTransitioning)
             .accessibilityLabel(controller.primaryButtonTitle)
             .help(

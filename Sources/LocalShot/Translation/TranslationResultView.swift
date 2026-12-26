@@ -40,20 +40,34 @@ struct TranslationResultView: View {
                 Toggle("显示译文", isOn: $model.showsTranslation)
                     .toggleStyle(.switch)
 
-                Button("复制原文", systemImage: "doc.on.doc") {
+                Button {
                     model.copySourceText()
+                } label: {
+                    Label(
+                        model.copiedFeedbackKey == "all-source" ? "已复制" : "复制原文",
+                        systemImage: model.copiedFeedbackKey == "all-source" ? "checkmark" : "doc.on.doc"
+                    )
                 }
+                .buttonStyle(LocalShotIconButtonStyle(horizontalPadding: 10))
                 .disabled(model.combinedSourceText.isEmpty)
 
-                Button("复制译文", systemImage: "doc.on.doc") {
+                Button {
                     model.copyTargetText()
+                } label: {
+                    Label(
+                        model.copiedFeedbackKey == "all-target" ? "已复制" : "复制译文",
+                        systemImage: model.copiedFeedbackKey == "all-target" ? "checkmark" : "doc.on.doc"
+                    )
                 }
+                .buttonStyle(LocalShotIconButtonStyle(horizontalPadding: 10))
                 .disabled(model.combinedTargetText.isEmpty)
 
-                Button("导出图片", systemImage: "square.and.arrow.down") {
+                Button {
                     model.exportAs()
+                } label: {
+                    Label("导出图片", systemImage: "square.and.arrow.down")
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(LocalShotPrimaryButtonStyle(horizontalPadding: 12))
                 .disabled(model.translatedBlocks.isEmpty)
             }
             .padding(14)
@@ -80,45 +94,20 @@ struct TranslationResultView: View {
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 10) {
                                 ForEach(model.translatedBlocks) { block in
-                                    VStack(alignment: .leading, spacing: 5) {
-                                        HStack(alignment: .top, spacing: 6) {
-                                            Text(block.sourceText)
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                                .textSelection(.enabled)
-                                            Spacer(minLength: 6)
-                                            Button {
-                                                model.copy(block.sourceText)
-                                            } label: {
-                                                Image(systemName: "doc.on.doc")
-                                            }
-                                            .buttonStyle(.borderless)
-                                            .help("复制此原文块")
-                                            .accessibilityLabel("复制此原文块")
-                                        }
-                                        HStack(alignment: .top, spacing: 6) {
-                                            Text(block.targetText)
-                                                .textSelection(.enabled)
-                                            Spacer(minLength: 6)
-                                            Button {
-                                                model.copy(block.targetText)
-                                            } label: {
-                                                Image(systemName: "doc.on.doc")
-                                            }
-                                            .buttonStyle(.borderless)
-                                            .help("复制此译文块")
-                                            .accessibilityLabel("复制此译文块")
-                                        }
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(10)
-                                    .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+                                    TranslationBlockCard(
+                                        block: block,
+                                        copiedSource: model.copiedFeedbackKey == "src-\(block.id.uuidString)",
+                                        copiedTarget: model.copiedFeedbackKey == "tgt-\(block.id.uuidString)",
+                                        onCopySource: { model.copySourceBlock(block) },
+                                        onCopyTarget: { model.copyTargetBlock(block) }
+                                    )
                                 }
                             }
                             .padding(12)
                         }
                     }
                 }
+                .background(LocalShotTheme.canvasStage)
                 .frame(minWidth: 280, idealWidth: 330)
             }
         }
@@ -174,5 +163,78 @@ struct TranslationResultView: View {
                 model.failTranslation("系统翻译失败：\(error.localizedDescription)")
             }
         }
+    }
+}
+
+@available(macOS 15.0, *)
+private struct TranslationBlockCard: View {
+    let block: TranslationTextBlock
+    let copiedSource: Bool
+    let copiedTarget: Bool
+    let onCopySource: () -> Void
+    let onCopyTarget: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var hoverState = HoverState()
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .top, spacing: 6) {
+                Text(block.sourceText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                Spacer(minLength: 6)
+                Button(action: onCopySource) {
+                    Image(systemName: copiedSource ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(copiedSource ? LocalShotTheme.accent : .secondary)
+                        .frame(width: 22, height: 20)
+                }
+                .buttonStyle(.plain)
+                .opacity(hoverState.isHovered || copiedSource ? 1 : 0.62)
+                .help(copiedSource ? "已复制原文" : "复制此原文块")
+                .accessibilityLabel(copiedSource ? "已复制原文" : "复制此原文块")
+            }
+
+            Divider()
+                .opacity(0.6)
+
+            HStack(alignment: .top, spacing: 6) {
+                Text(block.targetText)
+                    .textSelection(.enabled)
+                Spacer(minLength: 6)
+                Button(action: onCopyTarget) {
+                    Image(systemName: copiedTarget ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(copiedTarget ? LocalShotTheme.accent : .secondary)
+                        .frame(width: 22, height: 20)
+                }
+                .buttonStyle(.plain)
+                .opacity(hoverState.isHovered || copiedTarget ? 1 : 0.62)
+                .help(copiedTarget ? "已复制译文" : "复制此译文块")
+                .accessibilityLabel(copiedTarget ? "已复制译文" : "复制此译文块")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(LocalShotTheme.card, in: shape)
+        .overlay {
+            shape.stroke(
+                hoverState.isHovered ? LocalShotTheme.accent.opacity(0.38) : LocalShotTheme.cardStroke,
+                lineWidth: 1
+            )
+        }
+        .shadow(color: .black.opacity(hoverState.isHovered ? 0.06 : 0.025), radius: hoverState.isHovered ? 6 : 2, y: 1)
+        .onHover { hovering in
+            hoverState.isHovered = hovering
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hoverState.isHovered)
+    }
+
+    @MainActor
+    private final class HoverState: ObservableObject {
+        @Published var isHovered = false
     }
 }

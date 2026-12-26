@@ -14,10 +14,27 @@ struct AnnotationCanvasView: View {
             let frame = imageFrame(in: proxy.size)
 
             ZStack {
-                Color(nsColor: .windowBackgroundColor)
+                LocalShotTheme.canvasStage
+                Canvas { context, size in
+                    let spacing: CGFloat = 22
+                    let dotColor = Color.primary.opacity(0.065)
+                    var y = spacing / 2
+                    while y < size.height {
+                        var x = spacing / 2
+                        while x < size.width {
+                            context.fill(
+                                Path(ellipseIn: CGRect(x: x - 0.9, y: y - 0.9, width: 1.8, height: 1.8)),
+                                with: .color(dotColor)
+                            )
+                            x += spacing
+                        }
+                        y += spacing
+                    }
+                }
+                .allowsHitTesting(false)
 
                 croppedImage(frame: frame)
-                    .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
+                    .shadow(color: .black.opacity(0.20), radius: 16, y: 6)
 
                 Canvas { context, _ in
                     var clippedContext = context

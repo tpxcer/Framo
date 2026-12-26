@@ -59,6 +59,48 @@ struct LocalShotBeautificationCheck {
                 throw BeautificationCheckError.failed("原图未正确居中渲染")
             }
 
+            let transparentOptions = ImageBeautificationOptions(
+                background: BeautificationBackgroundPreset.transparent.background,
+                padding: 40,
+                cornerRadius: 16,
+                shadowRadius: 0,
+                shadowOpacity: 0,
+                aspectRatio: .automatic
+            )
+            let transparentImage = try ImageBeautificationRenderer.renderImage(
+                baseImageURL: baseURL,
+                options: transparentOptions
+            )
+            guard transparentImage.width == 400, transparentImage.height == 260 else {
+                throw BeautificationCheckError.failed("透明背景渲染尺寸错误：\(transparentImage.width)×\(transparentImage.height)")
+            }
+            let transparentCorner = try samplePixel(transparentImage, x: 4, y: 4)
+            guard transparentCorner.alpha < 0.01 else {
+                throw BeautificationCheckError.failed("透明背景角落像素不透明：alpha=\(transparentCorner.alpha)")
+            }
+            let transparentCenter = try samplePixel(transparentImage, x: 200, y: 130)
+            guard transparentCenter.alpha > 0.99, transparentCenter.blue > 0.7 else {
+                throw BeautificationCheckError.failed("透明背景中心未保留原图")
+            }
+
+            let alphaSourceURL = directory.appendingPathComponent("alpha-base.png")
+            try writeAlphaHoleImage(to: alphaSourceURL)
+            let alphaShadowImage = try ImageBeautificationRenderer.renderImage(
+                baseImageURL: alphaSourceURL,
+                options: ImageBeautificationOptions(
+                    background: BeautificationBackgroundPreset.transparent.background,
+                    padding: 40,
+                    cornerRadius: 16,
+                    shadowRadius: 16,
+                    shadowOpacity: 0.4,
+                    aspectRatio: .automatic
+                )
+            )
+            let holePixel = try samplePixel(alphaShadowImage, x: 140, y: 110)
+            guard holePixel.alpha < 0.01 else {
+                throw BeautificationCheckError.failed("开启阴影时原图透明孔洞被填黑：alpha=\(holePixel.alpha)")
+            }
+
             print("LocalShotBeautificationCheck: PASS")
         } catch {
             fputs("LocalShotBeautificationCheck: FAIL - \(error)\n", stderr)
@@ -93,6 +135,38 @@ struct LocalShotBeautificationCheck {
         CGImageDestinationAddImage(destination, image, nil)
         guard CGImageDestinationFinalize(destination) else {
             throw BeautificationCheckError.failed("无法写入基础图片")
+        }
+    }
+
+    private static func writeAlphaHoleImage(to url: URL) throws {
+        guard let context = CGContext(
+            data: nil,
+            width: 200,
+            height: 140,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            throw BeautificationCheckError.failed("无法创建透明孔洞测试图片")
+        }
+        context.clear(CGRect(x: 0, y: 0, width: 200, height: 140))
+        context.setFillColor(CGColor(red: 0.1, green: 0.6, blue: 0.9, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 200, height: 140))
+        context.clear(CGRect(x: 70, y: 40, width: 60, height: 60))
+
+        guard let image = context.makeImage(),
+              let destination = CGImageDestinationCreateWithURL(
+                url as CFURL,
+                UTType.png.identifier as CFString,
+                1,
+                nil
+              ) else {
+            throw BeautificationCheckError.failed("无法创建透明孔洞测试文件")
+        }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else {
+            throw BeautificationCheckError.failed("无法写入透明孔洞测试文件")
         }
     }
 

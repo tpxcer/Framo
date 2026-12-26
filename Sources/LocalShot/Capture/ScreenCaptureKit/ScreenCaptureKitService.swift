@@ -102,6 +102,7 @@ final class ScreenCaptureKitService: @unchecked Sendable {
             contentFilter: filter,
             configuration: configuration
         )
+        try Task.checkCancellation()
         try CaptureImageWriter.write(
             image,
             to: outputURL,
@@ -140,6 +141,7 @@ final class ScreenCaptureKitService: @unchecked Sendable {
             configuration.width = max(1, Int((CGFloat(display.width) * scaleFactor).rounded()))
             configuration.height = max(1, Int((CGFloat(display.height) * scaleFactor).rounded()))
             configuration.captureResolution = .best
+            try Task.checkCancellation()
             previews[display.displayID] = try await SCScreenshotManager.captureImage(
                 contentFilter: filter,
                 configuration: configuration
@@ -181,6 +183,7 @@ final class ScreenCaptureKitService: @unchecked Sendable {
             contentFilter: filter,
             configuration: configuration
         )
+        try Task.checkCancellation()
         try CaptureImageWriter.write(
             image,
             to: outputURL,

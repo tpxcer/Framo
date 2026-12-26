@@ -93,15 +93,25 @@ final class ScrollingCaptureProgressModel: ObservableObject {
 
 private struct ScrollingCaptureProgressView: View {
     @ObservedObject var model: ScrollingCaptureProgressModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var pulseState = PulseState()
 
     var body: some View {
+        let panelShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         VStack(spacing: 12) {
-            HStack(spacing: 9) {
-                ProgressView()
-                    .controlSize(.small)
-                Text("区域长截图 · 已采集 \(model.pageCount) 段")
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(LocalShotTheme.accent)
+                    .frame(width: 8, height: 8)
+                    .opacity(pulseState.dimmed ? 0.35 : 1)
+                    .animation(
+                        reduceMotion ? nil : .easeInOut(duration: 1.0).repeatForever(autoreverses: true),
+                        value: pulseState.dimmed
+                    )
+                Text("区域长截图")
                     .font(.headline)
                 Spacer(minLength: 0)
+                LocalShotTag(text: "已采集 \(model.pageCount) 段")
             }
 
             preview
@@ -114,24 +124,49 @@ private struct ScrollingCaptureProgressView: View {
 
             HStack(spacing: 8) {
                 Spacer(minLength: 0)
-                Button("完成", systemImage: "checkmark") {
+                Button {
                     model.onFinish()
+                } label: {
+                    Label("完成", systemImage: "checkmark")
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(LocalShotPrimaryButtonStyle(horizontalPadding: 12))
 
-                Button("取消", systemImage: "xmark") {
+                Button {
                     model.onCancel()
+                } label: {
+                    Label("取消", systemImage: "xmark")
                 }
+                .buttonStyle(LocalShotIconButtonStyle(horizontalPadding: 10))
                 .keyboardShortcut(.cancelAction)
             }
         }
         .padding(14)
         .frame(width: 300, height: 560)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(.regularMaterial, in: panelShape)
         .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(.quaternary, lineWidth: 1)
+            panelShape.stroke(.quaternary, lineWidth: 1)
         }
+        .overlay {
+            panelShape.strokeBorder(
+                LinearGradient(
+                    colors: [LocalShotTheme.glassHighlight, .clear],
+                    startPoint: .top,
+                    endPoint: .center
+                ),
+                lineWidth: 0.9
+            )
+        }
+        .onAppear {
+            guard !reduceMotion else { return }
+            DispatchQueue.main.async {
+                pulseState.dimmed = true
+            }
+        }
+    }
+
+    @MainActor
+    private final class PulseState: ObservableObject {
+        @Published var dimmed = false
     }
 
     private var preview: some View {

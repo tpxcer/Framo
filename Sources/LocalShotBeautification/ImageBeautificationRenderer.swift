@@ -37,13 +37,33 @@ public enum ImageBeautificationRenderer {
         return CGSize(width: ceil(width), height: ceil(height))
     }
 
-    public static func render(
+    public static func loadOrientedImage(from url: URL) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let pixelWidth = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let pixelHeight = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+              pixelWidth > 0,
+              pixelHeight > 0 else {
+            return nil
+        }
+        let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        if orientation == 1 {
+            return CGImageSourceCreateImageAtIndex(source, 0, nil)
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(pixelWidth, pixelHeight)
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+    }
+
+    public static func renderImage(
         baseImageURL: URL,
-        options: ImageBeautificationOptions,
-        outputURL: URL
-    ) throws {
-        guard let source = CGImageSourceCreateWithURL(baseImageURL as CFURL, nil),
-              let baseImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+        options: ImageBeautificationOptions
+    ) throws -> CGImage {
+        guard let baseImage = loadOrientedImage(from: baseImageURL) else {
             throw ImageBeautificationRendererError.imageReadFailed
         }
 
@@ -74,36 +94,60 @@ public enum ImageBeautificationRenderer {
             max(0, options.cornerRadius),
             min(imageRect.width, imageRect.height) / 2
         )
-        let imagePath = CGPath(
-            roundedRect: imageRect,
+
+        // 先将原图裁切到圆角离屏图中，再直接带阴影绘制，确保原图内部透明区域不被黑底填充
+        guard let roundedContext = CGContext(
+            data: nil,
+            width: Int(imageSize.width),
+            height: Int(imageSize.height),
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            throw ImageBeautificationRendererError.contextCreationFailed
+        }
+        let localRect = CGRect(origin: .zero, size: imageSize)
+        let localPath = CGPath(
+            roundedRect: localRect,
             cornerWidth: cornerRadius,
             cornerHeight: cornerRadius,
             transform: nil
         )
+        roundedContext.addPath(localPath)
+        roundedContext.clip()
+        roundedContext.interpolationQuality = .high
+        roundedContext.draw(baseImage, in: localRect)
+        guard let roundedImage = roundedContext.makeImage() else {
+            throw ImageBeautificationRendererError.contextCreationFailed
+        }
 
         let shadowRadius = min(max(0, options.shadowRadius), max(0, options.padding))
+        context.saveGState()
         if shadowRadius > 0, options.shadowOpacity > 0 {
-            context.saveGState()
             context.setShadow(
                 offset: CGSize(width: 0, height: -max(1, shadowRadius * 0.18)),
                 blur: shadowRadius,
                 color: CGColor(gray: 0, alpha: min(max(options.shadowOpacity, 0), 1))
             )
-            context.setFillColor(CGColor(gray: 0, alpha: 0.84))
-            context.addPath(imagePath)
-            context.fillPath()
-            context.restoreGState()
         }
-
-        context.saveGState()
-        context.addPath(imagePath)
-        context.clip()
         context.interpolationQuality = .high
-        context.draw(baseImage, in: imageRect)
+        context.draw(roundedImage, in: imageRect)
         context.restoreGState()
 
-        guard let renderedImage = context.makeImage(),
-              let destination = CGImageDestinationCreateWithURL(
+        guard let renderedImage = context.makeImage() else {
+            throw ImageBeautificationRendererError.imageWriteFailed
+        }
+        return renderedImage
+    }
+
+    public static func render(
+        baseImageURL: URL,
+        options: ImageBeautificationOptions,
+        outputURL: URL
+    ) throws {
+        let renderedImage = try renderImage(baseImageURL: baseImageURL, options: options)
+        guard let destination = CGImageDestinationCreateWithURL(
                 outputURL as CFURL,
                 UTType.png.identifier as CFString,
                 1,
